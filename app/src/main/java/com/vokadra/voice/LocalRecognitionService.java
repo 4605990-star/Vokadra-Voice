@@ -25,9 +25,9 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
-import java.util.List;
+import java.util.Collections;
 import java.util.Locale;
-import java.util.Map;
+import java.util.HashMap;
 import java.util.concurrent.Executors;
 
 public final class LocalRecognitionService extends RecognitionService {
@@ -69,8 +69,8 @@ public final class LocalRecognitionService extends RecognitionService {
             send(() -> callback.error(SpeechRecognizer.ERROR_RECOGNIZER_BUSY));
             return;
         }
-        String language = Locale.forLanguageTag(intent.getStringExtra(RecognizerIntent.EXTRA_LANGUAGE) == null
-            ? "ru" : intent.getStringExtra(RecognizerIntent.EXTRA_LANGUAGE)).getLanguage();
+        String requested = intent.getStringExtra(RecognizerIntent.EXTRA_LANGUAGE);
+        String language = Locale.forLanguageTag(requested == null ? "ru" : requested).getLanguage();
         if (!language.equals("ru") && !language.equals("zh")) {
             send(() -> callback.error(SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED));
             return;
@@ -200,12 +200,14 @@ public final class LocalRecognitionService extends RecognitionService {
     }
 
     private static WebResourceResponse response(String mime, InputStream data) {
-        return new WebResourceResponse(mime, "UTF-8", 200, "OK",
-            Map.of("Cache-Control", "no-store", "X-Content-Type-Options", "nosniff"), data);
+        var headers = new HashMap<String, String>();
+        headers.put("Cache-Control", "no-store");
+        headers.put("X-Content-Type-Options", "nosniff");
+        return new WebResourceResponse(mime, "UTF-8", 200, "OK", headers, data);
     }
 
     private static WebResourceResponse missing() {
-        return new WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", Map.of(),
+        return new WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", Collections.emptyMap(),
             new ByteArrayInputStream(new byte[0]));
     }
 
@@ -229,12 +231,12 @@ public final class LocalRecognitionService extends RecognitionService {
                 if (text == null) {
                     abandonDecoder();
                     fail(session, SpeechRecognizer.ERROR_SERVER);
-                } else if (text.isBlank()) {
+                } else if (text.trim().isEmpty()) {
                     fail(session, SpeechRecognizer.ERROR_NO_MATCH);
                 } else {
                     active = null;
                     Bundle result = new Bundle();
-                    result.putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, new ArrayList<>(List.of(text)));
+                    result.putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, new ArrayList<>(Collections.singletonList(text)));
                     send(() -> session.callback.results(result));
                 }
             });

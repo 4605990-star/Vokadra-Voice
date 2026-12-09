@@ -12,6 +12,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.ParcelFileDescriptor;
 import android.os.RemoteException;
 import android.speech.RecognitionService;
 import android.speech.RecognizerIntent;
@@ -48,14 +49,19 @@ public final class LocalRecognitionService extends RecognitionService {
         final Callback callback;
         final String language;
         final boolean dictation;
+        final ParcelFileDescriptor input;
         volatile boolean canceled;
         volatile boolean finish;
         volatile byte[] audio;
-        Session(int id, Callback callback, String language, boolean dictation) {
+        Session(int id, Callback callback, String language, boolean dictation, ParcelFileDescriptor input) {
             this.id = id;
             this.callback = callback;
             this.language = language;
             this.dictation = dictation;
+            this.input = input;
+        }
+        void closeInput() {
+            if (input != null) try { input.close(); } catch (IOException ignored) {}
         }
     }
 
@@ -75,14 +81,23 @@ public final class LocalRecognitionService extends RecognitionService {
             send(() -> callback.error(SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED));
             return;
         }
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+        ParcelFileDescriptor input = Build.VERSION.SDK_INT >= 33
+            ? intent.getParcelableExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, ParcelFileDescriptor.class) : null;
+        if (input == null && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             send(() -> callback.error(SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS));
+            return;
+        }
+        if (input != null && (intent.getIntExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, Capture.RATE) != Capture.RATE
+                || intent.getIntExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1) != 1
+                || intent.getIntExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, 2) != 2)) {
+            try { input.close(); } catch (IOException ignored) {}
+            send(() -> callback.error(SpeechRecognizer.ERROR_AUDIO));
             return;
         }
         Context microphone = Build.VERSION.SDK_INT >= 31
             ? createContext(new ContextParams.Builder().setNextAttributionSource(callback.getCallingAttributionSource()).build())
             : this;
-        var session = new Session(++nextId, callback, language, intent.getBooleanExtra(DICTATION_KEY, false));
+        var session = new Session(++nextId, callback, language, intent.getBooleanExtra(DICTATION_KEY, false), input);
         active = session;
         worker.execute(() -> record(session, microphone));
     }
@@ -98,16 +113,23 @@ public final class LocalRecognitionService extends RecognitionService {
         }
         try {
             if (session.canceled) return;
-            byte[] audio = Capture.record(microphone, session.dictation, () -> session.canceled, () -> session.finish,
-                new Capture.Listener() {
+            Capture.Listener listener = new Capture.Listener() {
                     @Override public void listening() { post(session, () -> session.callback.readyForSpeech(new Bundle())); }
                     @Override public void speech() { post(session, session.callback::beginningOfSpeech); }
                     @Override public void level(float level) { post(session, () -> session.callback.rmsChanged(level)); }
-                });
+                };
+            byte[] audio;
+            if (session.input == null) {
+                audio = Capture.record(microphone, session.dictation, () -> session.canceled, () -> session.finish, listener);
+            } else {
+                try (var input = new ParcelFileDescriptor.AutoCloseInputStream(session.input)) {
+                    audio = Capture.supplied(input, session.dictation, () -> session.canceled, () -> session.finish, listener);
+                }
+            }
             main.post(() -> decode(session, audio));
         } catch (SecurityException error) {
             main.post(() -> fail(session, SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS));
-        } catch (RuntimeException error) {
+        } catch (IOException | RuntimeException error) {
             main.post(() -> fail(session, SpeechRecognizer.ERROR_AUDIO));
         }
     }
@@ -119,12 +141,13 @@ public final class LocalRecognitionService extends RecognitionService {
     }
 
     @Override public void onStopListening(Callback callback) {
-        if (active != null && active.callback == callback) active.finish = true;
+        if (active != null && active.callback == callback && active.input == null) active.finish = true;
     }
 
     @Override public void onCancel(Callback callback) {
         if (active == null || active.callback != callback) return;
         active.canceled = true;
+        active.closeInput();
         active.audio = null;
         if (decoding == active) abandonDecoder();
         active = null;
@@ -256,6 +279,7 @@ public final class LocalRecognitionService extends RecognitionService {
     private void fail(Session session, int code) {
         if (active != session || session.canceled) return;
         active = null;
+        session.closeInput();
         session.audio = null;
         send(() -> session.callback.error(code));
     }
@@ -274,6 +298,7 @@ public final class LocalRecognitionService extends RecognitionService {
     @Override public void onDestroy() {
         if (active != null) {
             active.canceled = true;
+            active.closeInput();
             active.audio = null;
             active = null;
         }
